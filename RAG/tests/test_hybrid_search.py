@@ -12,7 +12,7 @@ discoverable from wherever pytest runs — run from the RAG/ directory.
 Run: pip install pytest && pytest   (from RAG/)
 """
 
-from hybrid_search import apply_min_score, reciprocal_rank_fusion
+from hybrid_search import apply_min_score, promote_to_parents, reciprocal_rank_fusion
 
 
 # ---- apply_min_score ----
@@ -76,3 +76,50 @@ def test_rrf_gives_partial_credit_to_single_list_matches():
     assert 5 in fused and 6 in fused
     # both were rank 0 (i.e. #1) in their own single list, so equal RRF score
     assert fused[5] == fused[6]
+
+
+# ---- promote_to_parents ----
+# Added Sept 14 (parent/child retrieval stage 2). child_metadata below only
+# ever needs the one field this function actually reads (parent_id) — kept
+# minimal on purpose so these tests don't depend on the full child-record
+# shape (text, source_file, header_path, child_index).
+
+def test_promote_maps_child_to_its_parent():
+    """The simple case: one child, one parent, straight passthrough of id + score."""
+    reranked_children = [(0, 4.8959)]
+    child_metadata = [{"parent_id": 2}]
+    assert promote_to_parents(reranked_children, child_metadata, top_k=3) == [(2, 4.8959)]
+
+
+def test_promote_dedups_keeping_the_highest_scoring_child():
+    """Two children (indices 0 and 1) both belong to parent_id=2. Since the
+    input is already sorted best-first, child 0's score (5.0) must be the
+    higher one — the dedup must keep that first occurrence and silently
+    drop child 1's, not double-count the same parent or keep the later one."""
+    reranked_children = [(0, 5.0), (1, 3.0), (2, 2.0)]
+    child_metadata = [
+        {"parent_id": 2},  # child 0 -> parent 2 (kept, score 5.0)
+        {"parent_id": 2},  # child 1 -> parent 2 (dropped — dup of an already-seen parent)
+        {"parent_id": 7},  # child 2 -> parent 7 (kept, score 2.0)
+    ]
+    assert promote_to_parents(reranked_children, child_metadata, top_k=3) == [(2, 5.0), (7, 2.0)]
+
+
+def test_promote_top_k_applies_after_dedup_not_before():
+    """This is the exact bug the promotion ordering was designed to avoid:
+    if reranked_children were pre-sliced to top_k=2 BEFORE promotion, the
+    distinct parent_id=9 match would never be seen at all. Here top_k is
+    applied by promote_to_parents itself, AFTER dedup collapses the two
+    parent-2 children into one — so the distinct parent_id=9 still makes it in."""
+    reranked_children = [(0, 5.0), (1, 4.0), (2, 3.0)]
+    child_metadata = [
+        {"parent_id": 2},  # kept
+        {"parent_id": 2},  # dropped (dup)
+        {"parent_id": 9},  # kept — would have been lost if sliced to top_k=2 pre-dedup
+    ]
+    assert promote_to_parents(reranked_children, child_metadata, top_k=2) == [(2, 5.0), (9, 3.0)]
+
+
+def test_promote_returns_empty_for_empty_input():
+    """No children survived reranking -> no parents to promote to, not an error."""
+    assert promote_to_parents([], [], top_k=3) == []

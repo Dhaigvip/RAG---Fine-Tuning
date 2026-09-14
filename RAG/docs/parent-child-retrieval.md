@@ -33,3 +33,15 @@ Stop using one chunk for both jobs. Split the two roles: search over something S
 
 ## What's deferred
 Sentence-level children and cross-file/whole-document parents are both real, documented alternatives (see above) — not implemented because the current corpus and matching failures observed so far don't call for them. Revisit sentence-level children specifically if paragraph-level children turn out too coarse once real notes (not the manufactured test set) are in the corpus.
+
+## Stage 2 — wiring children into embedding, indexing, and retrieval (added Sept 14)
+
+**Problem**: stage 1 (`chunking.py`) produces `child_chunks.jsonl`, but nothing embeds it, indexes it, or knows how to map a matched child back to its parent — the data just sits there.
+
+**Solution**: `embed.py`'s input file is now a CLI argument, defaulting to `child_chunks.jsonl` (children are the matching unit; parents are never embedded — they stay plain lookup records, per the chosen design above). `faiss_search.py` builds its index/metadata over the embedded children by default (still generic enough to index parents if ever needed). `hybrid_search.py` runs BM25 + vector search + RRF + rerank over children exactly as before, then a new `promote_to_parents()` step maps surviving children to their parent via `parent_id`, dedups, and returns the parent's full text as the actual context.
+
+**A decision worth documenting — rerank/promote ordering**: `promote_to_parents()` must run on the reranker's *entire* filtered candidate pool, not just the final `FINAL_TOP_K`. If reranking were sliced to `FINAL_TOP_K` first, and two of those top-K children happened to share a parent, dedup would silently return fewer results than requested — even when a distinct-parent child was sitting just below the cutoff. Fix: call `rerank()` with `top_k=len(candidate_indices)` (the cross-encoder already scores every candidate regardless of `top_k` — this costs nothing extra), then let `promote_to_parents()` do its own dedup-then-slice to `FINAL_TOP_K` *unique parents*. Verified with a synthetic 3-parent/5-child fixture (two parents with 2 children each, monkeypatched retrieval/rerank) — confirms a low-scoring but distinct-parent child still makes the final top 3 instead of being crowded out by a duplicate.
+
+**Testing**: `promote_to_parents()` is a pure function (plain data in/out, no AWS/model/FAISS dependency), unit-tested in `tests/test_hybrid_search.py` — basic mapping, dedup-keeps-highest-scoring-child, top_k-applied-after-dedup (the bug case above), and empty input. Verified locally against stubbed AWS/ML dependencies (no network access in my sandbox to install the real packages) — all 11 tests (7 existing + 4 new) pass, and a full `search()` dry run with fake candidates confirms the display/promotion path doesn't crash. Real `pytest` run on your machine against the actual packages is still the authoritative check.
+
+**Not yet done**: real end-to-end run against your actual `child_chunks.jsonl` (embed → build index → query) hasn't been executed or verified against real data yet — that's the next step.

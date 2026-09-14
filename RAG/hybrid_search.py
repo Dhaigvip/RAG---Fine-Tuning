@@ -1,8 +1,9 @@
 """
 hybrid_search.py — combine BM25 keyword search + FAISS vector search via
-Reciprocal Rank Fusion, then rerank the fused candidates. Two reranker
-BACKENDS are implemented side by side — see reranking-strategies.md for the
-full writeup of why both exist:
+Reciprocal Rank Fusion, rerank the fused candidates, then PROMOTE surviving
+matches from their small child chunk up to their larger parent chunk before
+returning them. Two reranker BACKENDS are implemented side by side — see
+reranking-strategies.md for the full writeup of why both exist:
 
   - "local"   (default): sentence-transformers CrossEncoder, runs on-device.
   - "bedrock": Amazon Bedrock Rerank API (Cohere/Amazon rerank models) — the
@@ -13,10 +14,12 @@ full writeup of why both exist:
 
 Pick the backend with TOOL_RAG_RERANK_BACKEND=local|bedrock in .env.
 
-Mechanism, in order (see retrieval-concepts.md and reranking-strategies.md
-for the full explanations):
-1. Load chunks + the FAISS index already built by faiss_search.py --build.
-2. BM25: score every chunk against the query by term matching — catches
+Mechanism, in order (see retrieval-concepts.md, reranking-strategies.md, and
+parent-child-retrieval.md for the full explanations):
+1. Load CHILD chunks + the FAISS index already built by faiss_search.py
+   --build (children are the matching unit — see parent-child-retrieval.md).
+   Also load PARENTS (chunks.jsonl) as a plain, unembedded lookup list.
+2. BM25: score every child against the query by term matching — catches
    exact terms (names, commands, acronyms) that embeddings can blur.
 3. Vector search: same FAISS cosine-similarity search as faiss_search.py —
    catches paraphrases/synonyms that BM25 misses entirely (calls Bedrock
@@ -25,23 +28,35 @@ for the full explanations):
 4. Reciprocal Rank Fusion (RRF): merge the two ranked lists using RANKS,
    not raw scores — BM25 scores and cosine similarities live on
    incomparable scales, but ranks are always comparable.
-5. Rerank: send the fused top candidates to whichever backend is selected —
+5. Rerank: send the fused candidates to whichever backend is selected —
    it looks at the query and each candidate together (unlike the bi-encoder
    similarity used for vector search), producing a more precise final
    ranking than either retrieval signal alone. A per-backend score threshold
    (LOCAL_MIN_SCORE / BEDROCK_MIN_SCORE) is then applied so a query with no
-   genuinely relevant chunk returns fewer than FINAL_TOP_K results instead of
-   being padded with confidently-irrelevant ones — see reranking-strategies.md.
+   genuinely relevant chunk returns fewer results instead of being padded
+   with confidently-irrelevant ones — see reranking-strategies.md. NOTE:
+   this now reranks the FULL fused candidate pool, not just FINAL_TOP_K —
+   see promote_to_parents() below for why.
+6. Promote: map each surviving CHILD back to its PARENT via parent_id,
+   dedup (multiple children can share one parent — keep only the
+   highest-scoring one), then slice to FINAL_TOP_K unique parents. The
+   parent's full text — not the small child fragment that matched — is
+   what actually gets returned as context. This is the "small-to-big" swap
+   parent-child-retrieval.md describes: small unit for matching, large unit
+   for what's shown.
 
 Requires: pip install rank-bm25 sentence-transformers
-Run `python faiss_search.py --build` first if you haven't already.
+Run `python embed.py` then `python faiss_search.py --build` first if you
+haven't already (embeds/indexes children by default — see embed.py).
 
 Usage:
     python hybrid_search.py <query text>
 """
 
+import json
 import os
 import sys
+from pathlib import Path
 
 import boto3
 import numpy as np
@@ -53,7 +68,9 @@ from faiss_search import load_index
 
 RRF_K = 60            # standard RRF constant
 CANDIDATE_POOL = 10   # fused candidates sent to the reranker
-FINAL_TOP_K = 3
+FINAL_TOP_K = 3        # unique PARENTS returned after promotion (not children)
+
+PARENTS_PATH = Path(__file__).parent / "output" / "chunks.jsonl"
 
 # Which reranker implementation to use — "local" needs no AWS access at all
 # and is the default since the "bedrock" backend is currently SCP-blocked on
@@ -115,16 +132,32 @@ def _get_bedrock_agent():
     return _bedrock_agent
 
 
+def load_parents() -> list:
+    """Load chunks.jsonl — the PARENT chunks, as plain lookup records.
+
+    Added Sept 14 (parent/child retrieval stage 2). Parents are never
+    embedded or indexed (see parent-child-retrieval.md — only children are
+    the matching unit), so this is just a flat JSON-lines read, no FAISS/
+    embedding involved. A child's parent_id is its position in THIS list —
+    chunking.py guarantees that ordering matches embed.py/faiss_search.py's
+    processing order for chunks.jsonl, so parents[parent_id] is a direct,
+    O(1) lookup with no separate ID-matching logic needed."""
+    lines = PARENTS_PATH.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
 def bm25_rank(query: str, metadata: list) -> list:
     """Return chunk indices ranked best-to-worst by BM25 score.
 
     BM25 is pure text matching — it never sees an embedding vector. `metadata`
     here (loaded from faiss_metadata.jsonl) is a slightly misleading name: it
     holds each chunk's actual text plus true metadata (source_file,
-    header_path, chunk_index) bundled together — everything about the chunk
-    EXCEPT its embedding, which lives only inside the FAISS index file. This
-    function reads c["text"] (the real content) and tokenizes it into words;
-    it has no access to, and no use for, the vector representation at all."""
+    header_path, and — as of Sept 14 — parent_id/child_index for children)
+    bundled together — everything about the chunk EXCEPT its embedding, which
+    lives only inside the FAISS index file. This function reads c["text"]
+    (the real content) and tokenizes it into words; it has no access to, and
+    no use for, the vector representation at all. As of Sept 14 this operates
+    on CHILD chunks (the matching unit), not parents."""
     tokenized_corpus = [c["text"].lower().split() for c in metadata]
     bm25 = BM25Okapi(tokenized_corpus)
     scores = bm25.get_scores(query.lower().split())
@@ -137,7 +170,8 @@ def vector_rank(query: str, index, k: int) -> list:
     The exact mirror image of bm25_rank: this function embeds the query
     (embed_text) and compares that vector against every vector stored in the
     FAISS index via cosine similarity. It never looks at any chunk's raw text
-    — from here, a chunk is purely a point in 1024-dimensional space.
+    — from here, a chunk is purely a point in 1024-dimensional space. As of
+    Sept 14 the index holds CHILD vectors (see faiss_search.py).
 
     bm25_rank and vector_rank are deliberately two independent signals
     computed from two different representations of the same chunk (its words
@@ -183,7 +217,11 @@ def rerank_local(query: str, candidate_indices: list, metadata: list, top_k: int
     "top_k: fixed count vs relevance threshold" note in reranking-strategies.md.
 
     Returns (index, relevance_score) tuples, best first — may be FEWER than
-    top_k when a threshold is active and the corpus has no better matches."""
+    top_k when a threshold is active and the corpus has no better matches.
+    NOTE: model.predict() below already scores every candidate in
+    candidate_indices regardless of top_k — so calling this with a larger
+    top_k (as search() now does, to support promotion — see
+    promote_to_parents()) costs nothing extra; only the final slice changes."""
     model = _get_cross_encoder()
     documents = [metadata[i]["text"] for i in candidate_indices]
     pairs = [(query, doc) for doc in documents]
@@ -203,8 +241,10 @@ def rerank_bedrock(query: str, candidate_indices: list, metadata: list, top_k: i
 
     Applies BEDROCK_MIN_SCORE after ranking (see apply_min_score()) — unset by
     default since this backend has zero real usage yet to calibrate a cutoff
-    from. Bedrock is asked for numberOfResults=top_k directly, so this filter
-    can only ever shrink what comes back, never reorder or grow it.
+    from. Bedrock is asked for numberOfResults=top_k directly, so — unlike
+    rerank_local — a larger top_k here DOES mean Bedrock itself returns more
+    results (it doesn't score every candidate up front the way the local
+    cross-encoder loop does); still cheap at this candidate-pool size.
 
     Returns (index, relevance_score) tuples, best first."""
     bedrock_agent = _get_bedrock_agent()
@@ -240,32 +280,90 @@ def rerank(query: str, candidate_indices: list, metadata: list, top_k: int) -> l
     return rerank_local(query, candidate_indices, metadata, top_k)
 
 
-def search(query: str):
-    index, metadata = load_index()
+def promote_to_parents(reranked_children: list, child_metadata: list, top_k: int) -> list:
+    """Map surviving CHILD matches back to their PARENT, dedup, slice to top_k.
 
-    bm25_ranked = bm25_rank(query, metadata)
-    vector_ranked = vector_rank(query, index, k=len(metadata))
+    Added Sept 14 (parent/child retrieval stage 2) — this is the actual
+    "small-to-big" swap: matching happened on small children, but this
+    promotes each match to the id of its larger parent before anything gets
+    shown or handed to generation. See parent-child-retrieval.md for the
+    full design.
+
+    Args:
+        reranked_children: (child_idx, score) pairs, already sorted best-first
+            (i.e. the output of rerank(), called with a top_k LARGE ENOUGH to
+            cover the whole fused candidate pool — see search() below for why
+            this must not already be sliced to FINAL_TOP_K).
+        child_metadata: the child records list (from faiss_metadata.jsonl),
+            positionally aligned with reranked_children's indices — each
+            record must carry "parent_id".
+        top_k: how many UNIQUE parents to return.
+
+    Returns:
+        (parent_id, score) pairs, best first, deduped, sliced to top_k. The
+        score carried through is the matching child's rerank score — since
+        the input is already sorted best-first, the FIRST child seen for a
+        given parent_id is necessarily that parent's best-scoring child, so
+        "keep first occurrence, skip repeats" is exactly equivalent to "keep
+        the max score per parent" — just simpler to write.
+
+    Pure function (plain data in, plain data out, no AWS/model/FAISS
+    dependency) — see tests/test_hybrid_search.py."""
+    seen_parent_ids = set()
+    promoted = []
+    for child_idx, score in reranked_children:
+        parent_id = child_metadata[child_idx]["parent_id"]
+        if parent_id in seen_parent_ids:
+            continue  # a higher-or-equal-scoring sibling child already claimed this parent
+        seen_parent_ids.add(parent_id)
+        promoted.append((parent_id, score))
+        if len(promoted) >= top_k:
+            break
+    return promoted
+
+
+def search(query: str):
+    index, child_metadata = load_index()
+    parents = load_parents()
+
+    bm25_ranked = bm25_rank(query, child_metadata)
+    vector_ranked = vector_rank(query, index, k=len(child_metadata))
     fused = reciprocal_rank_fusion([bm25_ranked, vector_ranked])
     candidate_indices = [idx for idx, _ in fused[:CANDIDATE_POOL]]
 
     print(f"\nQuery: {query!r}")
-    print(f"BM25 top:    {[metadata[i]['source_file'] for i in bm25_ranked[:3]]}")
-    print(f"Vector top:  {[metadata[i]['source_file'] for i in vector_ranked[:3]]}")
-    print(f"RRF-fused candidates -> reranker ({RERANK_BACKEND}): {[metadata[i]['source_file'] for i in candidate_indices]}")
+    print(f"BM25 top:    {[child_metadata[i]['source_file'] for i in bm25_ranked[:3]]}")
+    print(f"Vector top:  {[child_metadata[i]['source_file'] for i in vector_ranked[:3]]}")
+    print(f"RRF-fused candidates -> reranker ({RERANK_BACKEND}): "
+          f"{[child_metadata[i]['source_file'] for i in candidate_indices]}")
 
-    reranked = rerank(query, candidate_indices, metadata, top_k=FINAL_TOP_K)
+    # Rerank the FULL candidate pool (not just FINAL_TOP_K) — promotion below
+    # can collapse multiple children onto one parent via dedup, so slicing to
+    # FINAL_TOP_K before promoting could silently under-fill the final result
+    # even when a distinct-parent match was sitting just below the cutoff.
+    reranked_children = rerank(query, candidate_indices, child_metadata, top_k=len(candidate_indices))
 
-    if not reranked:
+    if not reranked_children:
         print(f"\nNo candidates passed the relevance threshold — nothing confidently "
               f"relevant found for this query in the current corpus.\n")
         return
 
-    print(f"\nFinal reranked top {len(reranked)} (requested {FINAL_TOP_K}):\n")
-    for rank, (idx, score) in enumerate(reranked, start=1):
-        chunk = metadata[idx]
-        print(f"{rank}. relevance={score:.4f}  [{chunk['source_file']}] {chunk['header_path'] or '(no header)'}")
-        preview = chunk["text"].replace("\n", " ")[:150]
-        print(f"   {preview}...\n")
+    promoted = promote_to_parents(reranked_children, child_metadata, top_k=FINAL_TOP_K)
+
+    print(f"\n{len(reranked_children)} child match(es) passed the relevance threshold "
+          f"-> {len(promoted)} unique parent(s) after promotion (requested {FINAL_TOP_K}):\n")
+    for rank, (parent_id, score) in enumerate(promoted, start=1):
+        parent = parents[parent_id]
+        # Show which child actually matched, for transparency/debugging — the
+        # first reranked child whose parent_id equals this parent's is exactly
+        # the one promote_to_parents() picked (same "first occurrence wins" rule).
+        matched_child_idx = next(i for i, _ in reranked_children if child_metadata[i]["parent_id"] == parent_id)
+        child_preview = child_metadata[matched_child_idx]["text"].replace("\n", " ")[:100]
+        print(f"{rank}. relevance={score:.4f}  [{parent['source_file']}] {parent['header_path'] or '(no header)'}")
+        print(f"   matched via child: {child_preview}...")
+        # ...but what's actually returned as context is the PARENT's full text.
+        parent_preview = parent["text"].replace("\n", " ")[:200]
+        print(f"   parent context:    {parent_preview}...\n")
 
 
 if __name__ == "__main__":

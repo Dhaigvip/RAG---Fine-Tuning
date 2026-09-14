@@ -1,11 +1,21 @@
 """
-faiss_search.py — build a local FAISS index from embedded_chunks.jsonl and
+faiss_search.py — build a local FAISS index from embedded chunks and
 search it with a query. Entirely local/free except the query embedding call
 itself, which still goes to Bedrock (you need a vector for the query text
 using the same model as the chunks).
 
+What gets indexed (updated Sept 14, parent/child retrieval stage 2):
+Per parent-child-retrieval.md's chosen design, this now indexes CHILDREN by
+default (embedded_child_chunks.jsonl) — children are the matching unit, so
+they're what search actually runs against. Parents (chunks.jsonl) are never
+embedded or indexed at all; they're plain lookup records fetched by position
+once hybrid_search.py promotes a matched child back to its parent. The
+metadata sidecar below stays generic enough to index parents too if ever
+pointed at embedded_chunks.jsonl instead — it writes whichever id fields
+(parent_id/child_index, or chunk_index) the input actually has.
+
 Mechanism:
-1. Load embedded_chunks.jsonl (chunk text + metadata + embedding, from embed.py).
+1. Load embedded_child_chunks.jsonl (chunk text + metadata + embedding, from embed.py).
 2. Build a FAISS IndexFlatIP — brute-force exact inner-product search.
    Titan v2 embeddings are already normalized (unit length, via normalize=True
    in embed.py), so inner product == cosine similarity here; no extra
@@ -22,7 +32,9 @@ Requires: pip install faiss-cpu
 
 Usage:
     python faiss_search.py --build              # build the index (run after each embed.py run)
-    python faiss_search.py <query text>          # search it
+    python faiss_search.py <query text>          # search it — note: this standalone search
+                                                  # returns raw CHILD text, no parent promotion.
+                                                  # Promotion only happens in hybrid_search.py.
 """
 
 import json
@@ -36,7 +48,7 @@ from embed import embed_text  # reuse the exact embedding call/config used durin
 
 INDEX_PATH = Path(__file__).parent / "output" / "faiss.index"
 METADATA_PATH = Path(__file__).parent / "output" / "faiss_metadata.jsonl"
-EMBEDDED_CHUNKS_PATH = Path(__file__).parent / "output" / "embedded_chunks.jsonl"
+EMBEDDED_CHUNKS_PATH = Path(__file__).parent / "output" / "embedded_child_chunks.jsonl"
 
 
 def build_index():
@@ -53,12 +65,20 @@ def build_index():
 
     with METADATA_PATH.open("w", encoding="utf-8") as f:
         for c in chunks:
-            f.write(json.dumps({
+            entry = {
                 "text": c["text"],
                 "source_file": c["source_file"],
                 "header_path": c["header_path"],
-                "chunk_index": c["chunk_index"],
-            }) + "\n")
+            }
+            # Children carry parent_id/child_index; parents carry chunk_index —
+            # write whichever this record actually has, so hybrid_search.py's
+            # promotion step can find parent_id when it's there.
+            if "parent_id" in c:
+                entry["parent_id"] = c["parent_id"]
+                entry["child_index"] = c["child_index"]
+            else:
+                entry["chunk_index"] = c["chunk_index"]
+            f.write(json.dumps(entry) + "\n")
 
     print(f"Built FAISS index: {len(chunks)} vectors, {dim} dimensions")
     print(f"Saved index to {INDEX_PATH}")
