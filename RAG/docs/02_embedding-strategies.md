@@ -28,13 +28,13 @@ Runnable locally (you already have Ollama available on this machine, so this pat
 - **Dimensionality vs. quality vs. storage/latency**: does the model support clean truncation (Matryoshka-style, like Titan v2 and OpenAI v3), or is it a fixed dimension with no graceful downsizing?
 
 ### Dimensions, explained
-An embedding is a list of N floats; each is one learned axis of meaning (not individually interpretable, but the *geometry* of the space is what makes retrieval work — similar meaning ends up close together). More dimensions generally means more capacity for fine-grained distinctions, with diminishing returns past a point. Cost on the other side: storage (1024 floats × 4 bytes ≈ 4KB/chunk vs. 256 ≈ 1KB) and search speed (comparing vectors, and traversing an HNSW index, both scale with dimension count) — both irrelevant at this project's scale, both real at millions of vectors.
+An embedding is a list of numbers representing text. Its **dimensions** are the number of values in that list: 1024 dimensions means 1024 numbers. More dimensions can retain more detail, but require more storage and computation. With 32-bit floats, 1024 dimensions use about 4 KB per vector; 256 use about 1 KB.
 
-**Why Titan v2 can offer 256/512/1024 from one model — Matryoshka Representation Learning (MRL).** A model *not* trained this way produces a vector where all dimensions matter roughly equally; chopping most of them off would produce semantic garbage, since nothing was prioritized. MRL changes the training objective: loss is computed on the full vector *and* on the first 512 *and* on the first 256, simultaneously, during the same training run — so the model is forced to front-load the most important information into the earliest dimensions, nested like Russian dolls (hence the name). That's why asking for `dimensions: 256` returns a valid, slightly-less-precise embedding rather than needing a separate reduction step (like PCA fit on your own data) after the fact.
+**Why Titan v2 offers 256/512/1024:** it supports shorter embeddings that retain useful information. A smaller vector saves space and computation, but may reduce retrieval quality. Test the trade-off on your own data.
 
 Dimension count (output vector size) is unrelated to input token limit (~8K for Titan v2) — different knobs.
 
-**This project**: stick with 1024 — the storage/speed savings from dropping dimensions only matter at a scale (millions of vectors, tight query latency budgets) nowhere near a personal notes KB, so there's no reason to trade away the accuracy edge of the full vector.
+**This project**: use 1024 as the starting point; storage and search costs are unlikely to matter much for a personal notes KB.
 - **Max input length per call**: Titan v2 caps around 8K tokens per embedding call — relevant if you ever wanted to embed a whole document as one summary vector (see document summary index, chunking-strategies.md #6).
 - **Multilingual need**: not relevant for this project (English notes).
 

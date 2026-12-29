@@ -17,6 +17,97 @@ Comprehensive learning materials and implementation guides for Retrieval-Augment
 
 ## 🎯 Quick Start
 
+### Run the RAG pipeline (Windows PowerShell)
+
+Run these commands from the repository root unless a step says otherwise.
+
+1. **Create and activate a virtual environment** (skip creation if you already have one):
+
+	```powershell
+	python -m venv .venv
+	.\.venv\Scripts\Activate.ps1
+	```
+
+	If you already activated a different project environment, use that instead.
+
+2. **Install dependencies:**
+
+	```powershell
+	python -m pip install tiktoken boto3 python-dotenv numpy faiss-cpu rank-bm25 sentence-transformers fastapi "uvicorn[standard]"
+	```
+
+3. **Configure AWS:**
+
+	```powershell
+	Set-Location .\RAG
+	if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+	```
+
+	In `.env`, set `AWS_REGION` and set `AWS_PROFILE` to your configured AWS profile, or remove `AWS_PROFILE` to use the default credential chain. You need Bedrock access to Titan Text Embeddings v2 and, for generation and the sample configuration's HyDE query transformation, Claude Haiku 4.5. The configured EU inference profile requires suitable region and IAM permissions. Bedrock calls incur AWS charges; keep credentials out of `.env` and version control.
+
+4. **Add Markdown notes** to `RAG/data/` (the supplied notes can be used to try the pipeline). From the `RAG` directory, create parent and child chunks:
+
+	```powershell
+	python .\step01_chunking.py
+	```
+
+	This writes `output/chunks.jsonl` and `output/child_chunks.jsonl`.
+
+5. **Embed the children** using Bedrock:
+
+	```powershell
+	python .\step02_embed.py
+	```
+
+	This writes `output/embedded_child_chunks.jsonl`.
+
+6. **Build the local FAISS index:**
+
+	```powershell
+	python .\step03_faiss_search.py --build
+	```
+
+	Optionally, try vector search (the query embedding uses Bedrock):
+
+	```powershell
+	python .\step03_faiss_search.py "How do I use Docker Compose?"
+	```
+
+7. **Try hybrid search:**
+
+	```powershell
+	python .\step04_hybrid_search.py "How do I use Docker Compose?"
+	```
+
+	This searches child chunks, reranks matches, and returns parent context. The default local reranker downloads a model on first use; the sample `.env` also enables HyDE, which calls Bedrock. Set `TOOL_RAG_QUERY_TRANSFORM=none` in `.env` to disable HyDE.
+
+8. **Generate an answer:**
+
+	```powershell
+	python .\step05_generate.py "How do I use Docker Compose?"
+	```
+
+	This retrieves context and calls Bedrock to generate a cited answer.
+
+9. **Optionally start the API:**
+
+	```powershell
+	python -m uvicorn step06_api:app --reload
+	```
+
+	Open http://127.0.0.1:8000/docs to try `POST /ask`. Stop the server with `Ctrl+C`.
+
+When notes change, rerun steps 4–6 in order before searching or generating answers. These steps overwrite the corresponding generated output files.
+
+### Debug the RAG pipeline in VS Code
+
+1. Install the VS Code Python and Python Debugger extensions, select the environment containing the dependencies using **Python: Select Interpreter**, and complete the AWS setup above.
+2. Open a stage's Python file and click beside a line number to set a breakpoint. Start with `main()` in `step01_chunking.py`.
+3. Open **Run and Debug** (`Ctrl+Shift+D`), select the matching launch configuration, and press `F5`. Run **RAG 01**, **RAG 02**, and **FAISS: Build Index** in order; then try **FAISS: Search Query**, **RAG 04**, **RAG 05**, or **RAG 06: API**.
+4. When execution pauses, use `F10` to step over a line, `F11` to step into a function, `Shift+F11` to step out, and `F5` to continue. Inspect variables in the debug sidebar.
+
+Change the search question in the relevant configuration's `args` in `.vscode/launch.json`. For the API, set a breakpoint in `step06_api.py`, start **RAG 06: API**, and submit a request at http://127.0.0.1:8000/docs. Debugging ingestion overwrites its output files; Bedrock-backed stages can incur charges.
+
 ### Interview Prep
 1. Read `AI_Engineering_Interview_Enhanced_Complete.md`
 2. Focus on sections most relevant to your target role
