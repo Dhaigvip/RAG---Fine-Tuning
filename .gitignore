@@ -3,13 +3,16 @@ Include/
 Lib/
 Scripts/
 pyvenv.cfg
+/share/
 
 # secrets / local config
 .env
+env
 
 # generated data — derived from notes, not source
 RAG/output/
 Fine Tune/output/
+Claude outputs/
 
 # python
 __pycache__/
